@@ -1,6 +1,6 @@
-import { createMap } from "./map3d.js?v=78";
+import { createMap } from "./map3d.js?v=79";
 import { createScatter } from "./scatter.js?v=39";
-import { t, tp, initI18n, applyTranslations, getLang, localizeError } from "./i18n.js?v=4";
+import { t, tp, initI18n, applyTranslations, getLang, localizeError } from "./i18n.js?v=5";
 
 const $ = s => document.querySelector(s);
 const api = async (p, body) => {
@@ -15,6 +15,8 @@ addEventListener("unhandledrejection", e => {
   const el = document.querySelector("#status"); if (el) el.textContent = localizeError(statusError);
 });
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+// a missing null_pct means the run has no random-direction controls; it is not a 0th percentile
+const fmtNullPct = v => v == null ? "not measured" : `${(v * 100).toFixed(0)}%`;
 const fmtDose = d => (d > 0 ? "+" : d < 0 ? "−" : "") + Math.abs(d);
 // brand names stay in their own script; never lowercase or translate them as identifiers
 const agentName = kind => (kind === "codex" ? "Codex" : "Claude");
@@ -220,6 +222,12 @@ for (let l = 0; l < arch.n_layers; l++) {
   layerSel.appendChild(o);
 }
 layerSel.onchange = () => { setLayer(+layerSel.value); map.enterLayer(+layerSel.value); };
+function stepLayer(d) {
+  const l = Math.max(0, Math.min(arch.n_layers - 1, (state.layer ?? 0) + d));
+  layerSel.value = l; setLayer(l); map.enterLayer(l);
+}
+$("#layer-prev").onclick = () => stepLayer(-1);
+$("#layer-next").onclick = () => stepLayer(1);
 
 async function setLayer(l) {
   state.layer = l; layerSel.value = l;
@@ -433,6 +441,13 @@ function webSummaryHTML() {
   const chips = list => list.length ? list.map(x => `<span class="chip" data-q="${esc(x.tok)}" title="${esc(t("web.chipTitle", { n: x.n, w: x.w }))}">${esc(x.tok)}<i>${x.n}</i></span>`).join("")
     : `<span class="faint">${t("web.nothing")}</span>`;
   const src = w.src === "steer" ? t("web.srcSteer") : t("web.srcLogit");
+  // a model with no connection index at all: say so instead of four "nothing above chance" rows
+  if (!Number(w.links)) return `<div class="head">${t("web.head", { layer: w.layer, n: w.n, links: 0, src })}</div>
+    <div class="wsum faint">${t("web.noIndex")}</div>`;
+  // links but no tokens: the map is drawing, the pooled summary needs a lens index this model does not have yet
+  const groups = [w.up.fed_by || [], w.up.held_by || [], w.down.toward || [], w.down.away || []];
+  if (!groups.some(g => g.length)) return `<div class="head">${t("web.head", { layer: w.layer, n: w.n, links: w.links, src })}</div>
+    <div class="wsum faint">${t("web.noLens")}</div>`;
   return `<div class="head">${t("web.head", { layer: w.layer, n: w.n, links: w.links, src })}</div>
     <div class="wsum"><div class="lab"><span class="sw up"></span>${t("web.fedBy", { n: w.up.neurons })}</div><div class="chips">${chips(w.up.fed_by)}</div></div>
     <div class="wsum"><div class="lab"><span class="sw down"></span>${t("web.heldBy")}</div><div class="chips">${chips(w.up.held_by || [])}</div></div>
@@ -501,6 +516,11 @@ function headHTML() {
   return role("q", H.q) + role("k", H.k) + role("v", H.reads) + role("o", H.writes);
 }
 function renderList() {
+  const sub = $("#list-sub");
+  if (sub) {
+    const total = (state.units[state.layer] || []).filter(u => u.kind === "neuron").length;
+    sub.textContent = state.layer == null ? "" : `L${state.layer} · ${total}`;
+  }
   $("#net").innerHTML = headHTML() || lensHTML() + webSummaryHTML() + nheadsHTML();
   if (lensResults) return renderResults(lensResults, $("#rows"));
   const q = $("#filter").value.trim().toLowerCase(), showR = $("#show-random").checked;
@@ -602,6 +622,35 @@ $("#list-hide").onclick = () => setListHidden(true);
 $("#list-tab").onclick = () => setListHidden(false);
 $("#f-collapse").onclick = () => setFocusCollapsed(true);
 $("#focus-tab").onclick = () => focusEl.classList.contains("on") ? setFocusCollapsed(false) : openClaude();
+$("#fit-view").onclick = () => { map.exitLayer(); map.home(); };
+
+// ---------- dots: size and brightness of the neuron cloud ----------
+const dotSizeEl = $("#dot-size"), dotBrightEl = $("#dot-bright");
+const DOT_RANGE = { size: [0.4, 3], bright: [0.2, 2.5] };
+const readDot = (k, def) => {
+  const [lo, hi] = DOT_RANGE[k.split(".").pop()];
+  const v = Number(localStorage.getItem(k));
+  return Number.isFinite(v) && v >= lo && v <= hi ? v : def;
+};
+let dotSize = 1, dotBright = 1;
+try { dotSize = readDot("ne.dotSize", 1); dotBright = readDot("ne.dotBright", 1); } catch {}
+function applyDotStyle() {
+  dotSizeEl.value = String(dotSize); dotBrightEl.value = String(dotBright);
+  map.setDotStyle({ size: dotSize, bright: dotBright });
+  try { localStorage.setItem("ne.dotSize", dotSize); localStorage.setItem("ne.dotBright", dotBright); } catch {}
+}
+dotSizeEl.addEventListener("input", () => { dotSize = +dotSizeEl.value; applyDotStyle(); });
+dotBrightEl.addEventListener("input", () => { dotBright = +dotBrightEl.value; applyDotStyle(); });
+applyDotStyle();
+// keyboard: h/0 fit, [ hide the list, Esc leave a faced sheet; never while typing in a control
+addEventListener("keydown", e => {
+  const tag = (e.target?.tagName || "").toUpperCase();
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(tag) || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === "h" || e.key === "0") { map.exitLayer(); map.home(); }
+  else if (e.key === "[") setListHidden(!$("#list").classList.contains("hidden"));
+  else if (e.key === "Escape") map.exitLayer();
+  else if (e.key === "/") { e.preventDefault(); $("#lens-q").focus(); }
+});
 
 // ---------- focus panel ----------
 const focusEl = $("#focus");
@@ -661,7 +710,7 @@ async function openNeuron(layer, n, kind = "neuron", push = true, fly = true) {
   if (!isFocus(layer, n, kind)) return;
   state.unit = u;
   setNameField(u.name || "");
-  if (u.stats) $("#f-rank").textContent = t("focus.rank", { rank: u.rank ?? "—", n: u.n_ranked, mass: (u.stats.mass ?? u.stats.z).toFixed(1), nullPct: (u.stats.null_pct * 100).toFixed(0) });
+  if (u.stats) $("#f-rank").textContent = t("focus.rank", { rank: u.rank ?? "—", n: u.n_ranked, mass: (u.stats.mass ?? u.stats.z).toFixed(1), nullPct: fmtNullPct(u.stats.null_pct) });
   renderExamples(u);
   renderDetails(u);
   const hasRollouts = !!(u.rollouts && u.rollouts.length);
@@ -765,7 +814,7 @@ async function loadLive(layer, n) {
     state.conError = err.message;
     if ($("#d-con")) markError($("#d-con"), err.message);
   });
-  if (!lens) return;
+  if (!lens?.up || !lens?.down) return;  // cache-only returns {}: nothing to draw, not an empty lens
   state.lens = { ...lens, layer, n }; renderList(); renderLensDetails();
   // R / J++ lens readouts arrive separately; empty when the indexes and the lens release are both missing
   api(`/api/lens/rjpp?layer=${layer}&n=${n}`).then(r => {
@@ -1014,6 +1063,34 @@ let saved = null; try { const v = localStorage.getItem("ne.layer"); if (v !== nu
 const first = have.includes(saved) ? saved : have.includes(22) ? 22 : (have[0] ?? 0);
 await setLayer(first);
 if (location.hash) fromHash(); else restoreFocus();
+
+// the whole census in one byte per neuron, so every floor is coloured, not only the open one
+async function loadRanks() {
+  try {
+    const r = await fetch("/api/ranks");
+    if (!r.ok) return;
+    map.setRanks(new Uint8Array(await r.arrayBuffer()));
+    if (r.headers.get("X-Ranks-Ready") !== "1") setTimeout(loadRanks, 8000);
+  } catch {}
+}
+loadRanks();
+
+// ---------- live data: the sweep writes rows, the page picks them up without a reload ----------
+// /api/index carries a version (floor count + newest run mtime). The server already re-parses a floor
+// when its file changes, so all this has to do is notice the version and drop its own cache.
+let dataVersion = index.version || null;
+async function pollData() {
+  let fresh;
+  try { fresh = await api("/api/index"); } catch { return; }
+  if (!fresh.version || fresh.version === dataVersion) return;
+  dataVersion = fresh.version;
+  index.layers = fresh.layers;
+  for (const o of layerSel.options) { const l = +o.value; o.textContent = `L${l}${index.layers[l] ? "" : " ·"}`; }
+  state.units = {}; state.unitMap = {};  // stale counts: every floor is refetched on demand
+  loadRanks();
+  await setLayer(state.layer);
+}
+setInterval(pollData, 10000);
 
 // ---------- claude: the Claude tab, one claude -p session per conversation ----------
 const agent = { chat: null, kind: "claude", busy: false, sending: 0, box: null, seg: null, segText: "", reply: "", waiters: [] };
@@ -1442,7 +1519,7 @@ function relabel() {
   const f = state.focus;
   if (f?.kind === "random") $("#f-id").textContent = t("focus.idRandom", { layer: f.layer, n: f.n });
   if ((f?.kind === "neuron" || f?.kind === "random") && state.unit) {
-    if (state.unit.stats) $("#f-rank").textContent = t("focus.rank", { rank: state.unit.rank ?? "—", n: state.unit.n_ranked, mass: (state.unit.stats.mass ?? state.unit.stats.z).toFixed(1), nullPct: (state.unit.stats.null_pct * 100).toFixed(0) });
+    if (state.unit.stats) $("#f-rank").textContent = t("focus.rank", { rank: state.unit.rank ?? "—", n: state.unit.n_ranked, mass: (state.unit.stats.mass ?? state.unit.stats.z).toFixed(1), nullPct: fmtNullPct(state.unit.stats.null_pct) });
     renderExamples(state.unit);
     renderDetails(state.unit);
     renderLensDetails();

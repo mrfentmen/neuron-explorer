@@ -748,52 +748,86 @@ class Runtime:
         push = [self._push_entry(pl, pn, d, m, (1,)) for pl, pn, d, m in pushes or []] or None
         return base, run(push, list(heads) if heads else None)
 
+    def _arch(self):
+        """(layers, intermediate) of the configured model."""
+        if getattr(self, "_arch_dims", None) is None:
+            try:
+                from transformers import AutoConfig
+                c = AutoConfig.from_pretrained(MODEL)
+                c = getattr(c, "text_config", c)
+                self._arch_dims = (int(c.num_hidden_layers), int(c.intermediate_size))
+            except Exception:
+                self._arch_dims = None
+        return self._arch_dims
+
+    def _fits(self, arr):
+        """True when a [L, N, ...] cache was built for the configured model. The caches in cache/ ship
+        with the repo and are Qwen-shaped; serving them for another model would silently return the
+        wrong neuron's connections and lens tokens."""
+        dims = self._arch()
+        return dims is None or tuple(arr.shape[:2]) == dims
+
     def con_index(self):
-        """Precomputed connections (build_connections.py), loaded once."""
+        """Precomputed connections, loaded once: the model's own file first, then the shipped one.
+
+        build_connections.py writes cache/connections.npz (Qwen-shaped); build_connections_granite.py writes
+        cache/connections_<model>.npz, so both can live side by side and _fits() picks the one for this model."""
         if self._con_idx is None:
-            path = os.path.join(CACHE, "connections.npz")
-            if os.path.exists(path):
+            slug = MODEL.split("/")[-1].replace(".", "_")
+            self._con_idx = False
+            for name in (f"connections_{slug}.npz", "connections.npz"):
+                path = os.path.join(CACHE, name)
+                if not os.path.exists(path):
+                    continue
                 z = np.load(path)
-                self._con_idx = {key: z[key] for key in z.files}
-                self._con_idx["k"] = int(z["k"])
-            else:
-                self._con_idx = False
+                idx = {key: z[key] for key in z.files}
+                idx["k"] = int(z["k"])
+                if self._fits(idx["down_layer"]):
+                    self._con_idx = idx
+                    break
         return self._con_idx or None
 
     # ---------- logit lens ----------
     def lens_index(self):
         if self._lens_idx is None:
             path = os.path.join(CACHE, "lens_index.npz")
+            self._lens_idx = False
             if os.path.exists(path):
                 z = np.load(path)
-                self._lens_idx = {"up": z["up"], "down": z["down"]}
-        return self._lens_idx
+                idx = {"up": z["up"], "down": z["down"]}
+                if self._fits(idx["up"]):
+                    self._lens_idx = idx
+        return self._lens_idx or None
 
     def r_index(self):
         """R-lens top tokens for every neuron (explorer/build_rjpp_index.py): up, down [L, N, k] token ids."""
         if getattr(self, "_r_idx", None) is None:
             path = os.path.join(CACHE, "r_index.npz")
-            self._r_idx = dict(np.load(path)) if os.path.exists(path) else False
+            d = dict(np.load(path)) if os.path.exists(path) else False
+            self._r_idx = d if d and self._fits(d["up"]) else False
         return self._r_idx or None
 
     def s_index(self):
         """S-lens (read side) top tokens for every neuron (explorer/build_s_index.py): up, down [L, N, k] token ids."""
         if getattr(self, "_s_idx", None) is None:
             path = os.path.join(CACHE, "s_index.npz")
-            self._s_idx = dict(np.load(path)) if os.path.exists(path) else False
+            d = dict(np.load(path)) if os.path.exists(path) else False
+            self._s_idx = d if d and self._fits(d["up"]) else False
         return self._s_idx or None
 
     def jpp_index(self):
         """J++-lens top tokens for every neuron (explorer/build_rjpp_index.py): up, down [L, N, k] token ids."""
         if getattr(self, "_jpp_idx", None) is None:
             path = os.path.join(CACHE, "jpp_index.npz")
-            self._jpp_idx = dict(np.load(path)) if os.path.exists(path) else False
+            d = dict(np.load(path)) if os.path.exists(path) else False
+            self._jpp_idx = d if d and self._fits(d["up"]) else False
         return self._jpp_idx or None
 
     def steer_index(self):
         if getattr(self, "_steer_idx", None) is None:
             path = os.path.join(CACHE, "steer_index.npz")
-            self._steer_idx = dict(np.load(path)) if os.path.exists(path) else False
+            d = dict(np.load(path)) if os.path.exists(path) else False
+            self._steer_idx = d if d and self._fits(d["up"]) else False
         return self._steer_idx or None
 
     def lens(self, layer, n, k=16):
@@ -812,6 +846,8 @@ class Runtime:
             if si is not None:
                 out.update(s_up=[v[t] for t in si["up"][layer, n, :k]], s_down=[v[t] for t in si["down"][layer, n, :k]])
             return out
+        if NO_MODEL:
+            return {}  # cache-only: there are no weights to read a lens out of
         self.ensure_loaded()
         if (layer, n, k) in self._lens_cache:
             return self._lens_cache[(layer, n, k)]
@@ -915,6 +951,11 @@ class Runtime:
             row = self._db.execute("SELECT val FROM con WHERE key = ?", (dkey,)).fetchone()
         if row:
             out = json.loads(row[0])
+            self._con_cache[key] = out
+            return out
+        if NO_MODEL:
+            # cache-only, and the connections cache that ships with the repo is shaped for another model
+            out = {"down": [], "up": []}
             self._con_cache[key] = out
             return out
         self.ensure_loaded()

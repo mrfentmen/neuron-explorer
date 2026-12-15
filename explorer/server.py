@@ -28,11 +28,16 @@ RUNS, STATS = os.path.join(ROOT, "runs"), os.path.join(ROOT, "stats")
 NEURONARY_ENV = {k: os.environ[k] for k in ("NEURONARY_TOKEN", "NEURONARY_API") if os.environ.get(k)}
 NAMES = os.path.join(ROOT, "explorer", "names.json")
 PORT = int(os.environ.get("PORT", 8791))
-_cfg = AutoConfig.from_pretrained(MODEL).get_text_config()
-ARCH = {"n_layers": _cfg.num_hidden_layers, "hidden": _cfg.hidden_size, "inter": _cfg.intermediate_size,
-        "layer_types": list(_cfg.layer_types), "attn_heads": _cfg.num_attention_heads,
-        "kv_heads": _cfg.num_key_value_heads, "linear_k_heads": _cfg.linear_num_key_heads,
-        "linear_v_heads": _cfg.linear_num_value_heads}
+_cfg = AutoConfig.from_pretrained(MODEL)
+_cfg = getattr(_cfg, "text_config", _cfg)  # multimodal configs wrap the text model; Granite's does not
+_n = _cfg.num_hidden_layers
+ARCH = {"n_layers": _n, "hidden": _cfg.hidden_size, "inter": _cfg.intermediate_size,
+        # Qwen3.5 has hybrid linear/full layers; Granite is full attention throughout
+        "layer_types": list(getattr(_cfg, "layer_types", ["full_attention"] * _n)),
+        "attn_heads": _cfg.num_attention_heads,
+        "kv_heads": getattr(_cfg, "num_key_value_heads", _cfg.num_attention_heads),
+        "linear_k_heads": getattr(_cfg, "linear_num_key_heads", 0),
+        "linear_v_heads": getattr(_cfg, "linear_num_value_heads", 0)}
 
 app = FastAPI()
 
@@ -76,7 +81,8 @@ def layer_runs():
         jsonl = meta_path.replace(".meta.json", ".jsonl")
         if not os.path.exists(jsonl):
             continue
-        key = (meta.get("design_name") == "main_rel", os.path.getsize(jsonl))
+        # priority lets a newer design (the 3-probe trio) own a floor without deleting the run it supersedes
+        key = (int(meta.get("priority", 0)), meta.get("design_name") == "main_rel", os.path.getsize(jsonl))
         if key > best.get(meta["layer"], ("", (False, 0)))[1]:
             best[meta["layer"]] = (jsonl, key)
     return {layer: path for layer, (path, _) in best.items()}
@@ -149,8 +155,53 @@ def names():
 @app.get("/api/index")
 def index():
     runs = layer_runs()
+    # Bumped whenever a floor file is rewritten or a new floor lands, so an open page can poll this
+    # instead of being reloaded by hand. Floors only ever gain rows, so max mtime is the right signal.
+    stamp = max((os.path.getmtime(p) for p in runs.values()), default=0)
     return {"model": MODEL, "arch": ARCH,
-            "layers": {str(l): os.path.basename(p) for l, p in sorted(runs.items())}, "status": rt.status}
+            "layers": {str(l): os.path.basename(p) for l, p in sorted(runs.items())},
+            "version": f"{len(runs)}:{stamp!r}", "status": rt.status}
+
+
+# ---- whole-brain ranks: one byte per neuron per layer (within-layer percentile of its mass, 255 = no rows) ----
+# 40 x 8192 = 320 KB, so the map can colour every floor at once instead of only the open one. Building it parses
+# every floor, which is slow the first time, so it runs in a thread and the page polls until X-Ranks-Ready is 1.
+_ranks = {"key": None, "buf": None, "ready": False, "lock": threading.Lock()}
+
+
+def _data_key():
+    runs = layer_runs()
+    return f"{len(runs)}:{max((os.path.getmtime(p) for p in runs.values()), default=0)!r}"
+
+
+def _build_ranks(key, L, N):
+    buf = bytearray([255]) * (L * N)
+    for l in range(L):
+        d = load_layer(l)
+        if not d:
+            continue
+        us = [u for u in d["units"] if u["kind"] == "neuron"]
+        us.sort(key=lambda u: u["mass"] if u.get("mass") is not None else u["z"])
+        step = 255 / (len(us) - 1) if len(us) > 1 else 0
+        base = l * N
+        for i, u in enumerate(us):
+            buf[base + u["neuron"]] = 0 if len(us) == 1 else round(i * step)
+    with _ranks["lock"]:
+        if _ranks["key"] == key:
+            _ranks.update(buf=buf, ready=True)
+
+
+@app.get("/api/ranks")
+def ranks():
+    L, N = ARCH["n_layers"], ARCH["inter"]
+    key = _data_key()
+    with _ranks["lock"]:
+        if _ranks["key"] != key or _ranks["buf"] is None:
+            _ranks.update(key=key, buf=bytearray([255]) * (L * N), ready=False)
+            threading.Thread(target=_build_ranks, args=(key, L, N), daemon=True).start()
+        buf, ready = bytes(_ranks["buf"]), _ranks["ready"]
+    return Response(buf, media_type="application/octet-stream",
+                    headers={"X-Ranks-Ready": "1" if ready else "0"})
 
 
 @app.get("/api/units")
@@ -231,7 +282,7 @@ async def connections(layer: int, n: int, k: int = 24, lens: int = 5):
 async def hover(layer: int, n: int):
     con = await asyncio.to_thread(rt.connections, layer, n, 16, 0)
     lens = await asyncio.to_thread(rt.lens, layer, n, 8)
-    return {"lens": lens["up"], "lens_neg": lens["down"], "steer": lens.get("steer_up"), "steer_neg": lens.get("steer_down"),
+    return {"lens": lens.get("up", []), "lens_neg": lens.get("down", []), "steer": lens.get("steer_up"), "steer_neg": lens.get("steer_down"),
             "r": lens.get("r_up"), "r_neg": lens.get("r_down"), "con": con}
 
 
@@ -522,6 +573,8 @@ def _lens_base():
 async def neuron_heads(layer: int, n: int):
     """The attention heads linked to a neuron by weights: z per head, per layer (runtime.neuron_heads), and the top
     heads per role, q / k / v / o (runtime.neuron_head_roles)."""
+    if NO_MODEL:  # cache-only: head geometry needs the weights; an empty result keeps the neuron panel usable
+        return {"layers": {}, "roles": {}}
     return {"layers": await asyncio.to_thread(rt.neuron_heads, layer, n),
             "roles": await asyncio.to_thread(rt.neuron_head_roles, layer, n)}
 
@@ -732,6 +785,8 @@ def cone_links(layer, n, k=2, zmin=15, cap=20000, first=None, hops=None):
     neuron's top `first` links (all when None), later hops each node's top k with z >= zmin, up to `hops` hops; each side keeps at most cap / 2 links.
     Rows: src layer, src neuron, dst layer, dst neuron, z * sign, hop (positive downstream, negative upstream)."""
     ci = rt.con_index()
+    if ci is None:
+        return []  # no connections cache for this model (the shipped one is Qwen-shaped)
     out = []
     for side, step in (("down", 1), ("up", -1)):
         zs, ls, ns, sg = ci[f"{side}_z"], ci[f"{side}_layer"], ci[f"{side}_n"], ci[f"{side}_sign"]
@@ -774,7 +829,11 @@ def web_summary(layer: int, n: int, first: int = 5, k: int = 2, top: int = 30, s
     commonly carry (`(`, ` a` in early layers) sink and tokens the web carries no more often than chance drop out.
     Downstream gives
     `toward` (the driven pole) and `away` (the opposite pole); upstream gives `fed_by` (the pole that excites it) and
-    `held_by` (the pole that inhibits it)."""
+    `    held_by` (the pole that inhibits it)."""
+    if NO_MODEL:  # the pooled tokens come from lenses; without weights there is no web to summarize
+        return {"src": src, "links": 0,
+                "down": {"neurons": 0, "toward": [], "away": []},
+                "up": {"neurons": 0, "fed_by": [], "held_by": []}}
     if src == "steer":
         lens, v, base, key_src = _lens_base()
     else:

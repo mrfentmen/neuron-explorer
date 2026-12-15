@@ -7,6 +7,12 @@ const en = {
   "nav.embeddings": "embeddings",
 
   "header.layer": "layer",
+  "header.sheet": "sheet",
+  "header.connections": "connections",
+  "header.searchGroup": "search",
+  "header.goto": "go to",
+  "header.fit": "fit",
+  "header.fitTitle": "fit all layers",
   "header.layoutTitle": "sheet layout",
   "header.layoutIndex": "index",
   "header.layoutWrites": "writes",
@@ -23,6 +29,11 @@ const en = {
   "header.search": "search",
   "header.language": "Language",
 
+  "dots.size": "size",
+  "dots.bright": "bright",
+  "dots.sizeTitle": "dot size",
+  "dots.brightTitle": "dot brightness",
+
   "view.colorNeuron": "neuron",
   "view.colorPrompt": "prompt",
   "view.colorDose": "dose",
@@ -32,8 +43,9 @@ const en = {
   "focus.name": "name",
   "focus.featureName": "feature name",
   "focus.idRandom": "L{layer} random {n}",
-  "focus.rank": "#{rank}/{n}  mass {mass}  null {nullPct}%",
+  "focus.rank": "#{rank}/{n}  mass {mass}  null {nullPct}",
 
+  "list.title": "neurons",
   "list.net": "net",
   "list.run": "run",
   "list.hide": "hide list",
@@ -145,6 +157,9 @@ const en = {
   "tool.Edit": "Edit",
   "tool.Bash": "Bash",
 
+  "map.hintOrbit": "drag to orbit",
+  "map.hintZoom": "scroll to zoom",
+  "map.hintSheet": "click a sheet to face it",
   "map.allLayers": "‹ all layers  ·  L{l}",
   "map.fullAttention": "full attention · {q} q / {kv} kv heads",
   "map.linearAttention": "linear attention · {k} k / {v} v heads",
@@ -159,6 +174,8 @@ const en = {
   "web.toward": "feeds → pushes toward · {n} downstream neurons",
   "web.away": "feeds → pushes away from",
   "web.nothing": "nothing above chance",
+  "web.noIndex": "no connection index for this model yet — build it with explorer/build_connections_granite.py",
+  "web.noLens": "links are drawn on the map; the token summary needs a lens index, which is not built for this model",
   "web.chipTitle": "{n} neurons · score {w}",
 
   "lens.heads": "heads",
@@ -225,6 +242,12 @@ const zh = {
   "nav.embeddings": "嵌入图",
 
   "header.layer": "层",
+  "header.sheet": "排列",
+  "header.connections": "连接",
+  "header.searchGroup": "搜索",
+  "header.goto": "跳转",
+  "header.fit": "全景",
+  "header.fitTitle": "显示全部层",
   "header.layoutTitle": "神经元排列",
   "header.layoutIndex": "序号",
   "header.layoutWrites": "写入",
@@ -241,6 +264,11 @@ const zh = {
   "header.search": "搜索",
   "header.language": "语言",
 
+  "dots.size": "大小",
+  "dots.bright": "亮度",
+  "dots.sizeTitle": "点大小",
+  "dots.brightTitle": "点亮度",
+
   "view.colorNeuron": "神经元",
   "view.colorPrompt": "提示词",
   "view.colorDose": "剂量",
@@ -250,8 +278,9 @@ const zh = {
   "focus.name": "名称",
   "focus.featureName": "特征名称",
   "focus.idRandom": "L{layer} 随机 {n}",
-  "focus.rank": "#{rank}/{n}  簇质量 {mass}  对照分位 {nullPct}%",
+  "focus.rank": "#{rank}/{n}  簇质量 {mass}  对照分位 {nullPct}",
 
+  "list.title": "神经元",
   "list.net": "网络",
   "list.run": "运行",
   "list.hide": "隐藏列表",
@@ -362,6 +391,9 @@ const zh = {
   "tool.Edit": "编辑文件",
   "tool.Bash": "命令行",
 
+  "map.hintOrbit": "拖动旋转",
+  "map.hintZoom": "滚轮缩放",
+  "map.hintSheet": "点击切片正对",
   "map.allLayers": "‹ 全部层 · L{l}",
   "map.fullAttention": "全注意力 · {q} 个 q / {kv} 个 kv 头",
   "map.linearAttention": "线性注意力 · {k} 个 k / {v} 个 v 头",
@@ -376,6 +408,8 @@ const zh = {
   "web.toward": "输出 · 推向 {n} 个下游神经元",
   "web.away": "输出 · 推离",
   "web.nothing": "未高于随机水平",
+  "web.noIndex": "此模型还没有连接索引（运行 explorer/build_connections_granite.py）",
+  "web.noLens": "连线已画在地图上；词元摘要需要透镜索引，此模型尚未构建",
   "web.chipTitle": "{n} 个神经元 · 得分 {w}",
 
   "lens.heads": "注意力头",

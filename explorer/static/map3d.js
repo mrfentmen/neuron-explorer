@@ -9,22 +9,35 @@ import { LineMaterial } from "three/addons/lines/LineMaterial.js";
 const SHEET = 4.2, GAP = 1.9, SHEET_Y0 = 0.7, ATTN_DX = -0.62, MLP_DX = 0.18;
 const PAL = {
   bg: 0x000000,
-  idle: new THREE.Color(0.036, 0.046, 0.052), swept: new THREE.Color(0.2, 0.24, 0.26),
+  idle: new THREE.Color(0.10, 0.12, 0.13), swept: new THREE.Color(0.32, 0.36, 0.38),
   lo: new THREE.Color(0.42, 0.30, 0.10), hi: new THREE.Color(1.0, 0.71, 0.28), named: new THREE.Color(1, 1, 1),
   link: new THREE.Color(0.22, 0.78, 1.0),
-  wire: 0x1c2a30, wireData: 0x3a5a66, slabEdge: 0x3c4a52, slabEdgeFull: 0x6a8592, head: 0x2f4a56, headFull: 0x5f8fa3,
+  wire: 0x18252b, wireData: 0x3f6a78, slabEdge: 0x2b3b43, slabEdgeFull: 0x4d7180, head: 0x243b45, headFull: 0x4a7383,
 };
 // overall brightness of everything drawn in the map (points, lines, slabs); 1 = original
-const BRIGHT = Number(new URLSearchParams(location.search).get("bright")) || 2.5;
+const BRIGHT = Number(new URLSearchParams(location.search).get("bright")) || 1.0;
 // the boost lifts the structure (sheets, wires, idle points); data colours keep their hue
 for (const k in PAL) if (!["bg", "swept", "lo", "hi", "named"].includes(k)) PAL[k] = new THREE.Color(PAL[k]).multiplyScalar(BRIGHT);
 
-function glowPoints(sizePx, maxScale = 3) {
+// data colours: a heat ramp (teal -> green -> yellow -> hot orange) so a measured neuron's mass reads as hue.
+// additive blending summed thousands of same-hue dots into white, which is why the sheets looked colourless.
+const RAMP = [[0, 0.16, 0.42, 0.55], [0.45, 0.10, 0.66, 0.46], [0.75, 0.95, 0.80, 0.22], [1, 1.0, 0.34, 0.18]]
+  .map(([t, r, g, b]) => [t, new THREE.Color(r, g, b)]);
+function rampColor(out, t) {
+  t = Math.max(0, Math.min(1, t));
+  let i = 1;
+  while (i < RAMP.length - 1 && t > RAMP[i][0]) i++;
+  const [t0, c0] = RAMP[i - 1], [t1, c1] = RAMP[i];
+  return out.copy(c0).lerp(c1, Math.max(0, Math.min(1, (t - t0) / (t1 - t0))));
+}
+
+function glowPoints(sizePx, maxScale = 3, blending = THREE.AdditiveBlending) {
   return new THREE.RawShaderMaterial({
     uniforms: { size: { value: sizePx * Math.min(devicePixelRatio, 2) }, ref: { value: 1 }, maxScale: { value: maxScale },
-      focusX: { value: 0 }, fadeW: { value: 1 }, fadeAmt: { value: 0 }, camSide: { value: 1 }, tdist: { value: 1 } },
+      focusX: { value: 0 }, fadeW: { value: 1 }, fadeAmt: { value: 0 }, camSide: { value: 1 }, tdist: { value: 1 },
+      bright: { value: 1 } },
     vertexShader: `precision highp float;
-      uniform mat4 modelViewMatrix, projectionMatrix; uniform float size, ref, maxScale, focusX, fadeW, fadeAmt, camSide, tdist;
+      uniform mat4 modelViewMatrix, projectionMatrix; uniform float size, ref, maxScale, focusX, fadeW, fadeAmt, camSide, tdist, bright;
       attribute vec3 position; attribute vec3 color; varying vec3 vC;
       void main() { float d = (position.x - focusX) / fadeW;
         vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * mv;
@@ -37,12 +50,12 @@ function glowPoints(sizePx, maxScale = 3) {
         float keep = mix(1.0, exp(-d * d), fadeAmt * 0.75) * mix(1.0, 1.0 - 0.6 * fadeAmt, front);
         // points nearer than the focus are drawn bigger; dim them by the extra size so they don't outshine it
         float sc = clamp(sqrt(ref / -mv.z), 0.6, maxScale), sc0 = clamp(sqrt(ref / tdist), 0.6, maxScale);
-        vC = color * keep * near * min(1.0, sc0 / sc);
+        vC = color * keep * near * min(1.0, sc0 / sc) * bright;
         gl_PointSize = size * sc; }`,
     fragmentShader: `precision highp float; varying vec3 vC;
       void main() { float r = length(gl_PointCoord - 0.5); if (r > 0.5) discard;
-        float edge = 1.0 - smoothstep(0.38, 0.5, r); gl_FragColor = vec4(vC * edge, 1.0); }`,
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+        float edge = 1.0 - smoothstep(0.38, 0.5, r); gl_FragColor = vec4(vC * edge, edge); }`,
+    transparent: true, depthWrite: false, blending,
   });
 }
 
@@ -55,12 +68,12 @@ export function createMap(canvas, labelsDiv, arch, cb) {
   const layerX = l => l * GAP;
   const X0 = ATTN_DX - 1.6, X1 = (L - 1) * GAP + MLP_DX + 1.4;
 
-  const insets = { left: 410, right: 0 };
+  const insets = { left: 392, right: 0 };
   const TARGET_X = Number(new URLSearchParams(location.search).get("targetx")) || 0;
   let fitPerPx = null;
   const camera = new THREE.PerspectiveCamera(32, 1, 0.02, 2000);
   let homeDist = 60;
-  const home = { target: new THREE.Vector3((L - 1) * GAP / 2, SHEET_Y0 + SHEET / 2 - 0.4, 0), dir: new THREE.Vector3(0.62, 0.4, 1).normalize() };
+  const home = { target: new THREE.Vector3((L - 1) * GAP / 2, SHEET_Y0 + SHEET / 2 - 0.4, 0), dir: new THREE.Vector3(0.55, 0.3, 1).normalize() };
   camera.position.copy(home.target).addScaledVector(home.dir, homeDist);
   const controls = new OrbitControls(camera, canvas);
   controls.target.copy(home.target);
@@ -88,9 +101,28 @@ export function createMap(canvas, labelsDiv, arch, cb) {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
   geo.setAttribute("color", new THREE.BufferAttribute(col, 3));
-  const pointMat = glowPoints(2.0, 5);
+  const pointMat = glowPoints(1.6, 5, THREE.NormalBlending);
   const points = new THREE.Points(geo, pointMat);
   scene.add(points);
+  // the current layer's measured neurons: drawn larger so a 40-unit layer stays legible in the overview
+  const unitGeo = new THREE.BufferGeometry();
+  const UNIT_SIZE = 5.5, UNIT_SEED = 2400;  // px at 1x; the size shrinks as a layer's coverage grows
+  const dotStyle = { size: 1, bright: 1 };  // the dot bar's two sliders (1 = the defaults)
+  let unitCount = 0;
+  let allRanks = null;  // one byte per neuron per layer from /api/ranks; 255 = that neuron has no rows
+  const rankTmp = new THREE.Color();
+  // colour every layer at once, not just the open floor: the whole brain shows where the data is
+  function paintAllColors() {
+    for (let l = 0; l < L; l++) for (let n = 0; n < N; n++) {
+      const k = (l * N + n) * 3, r = allRanks ? allRanks[l * N + n] : 255;
+      if (r === 255) { col[k] = PAL.idle.r; col[k + 1] = PAL.idle.g; col[k + 2] = PAL.idle.b; }
+      else rampColor(rankTmp, r / 255).toArray(col, k);
+    }
+  }
+  const unitMat = glowPoints(UNIT_SIZE, 2.5, THREE.NormalBlending);
+  const unitPts = new THREE.Points(unitGeo, unitMat);
+  unitPts.frustumCulled = false; unitPts.renderOrder = 1;
+  scene.add(unitPts);
 
   // structure
   const wires = [];
@@ -108,14 +140,15 @@ export function createMap(canvas, labelsDiv, arch, cb) {
     seg(V(ax, 0, 0), V(ax, SHEET_Y0, 0)); seg(V(mx, 0, 0), V(mx, SHEET_Y0, 0));
     const full = arch.layer_types[l] === "full_attention", t = full ? 0.3 : 0.1;
     const slab = new THREE.Mesh(new THREE.BoxGeometry(t, SHEET * 0.92, SHEET * 0.92), new THREE.MeshBasicMaterial({
-      color: full ? 0x8fa6b2 : 0x6f8590, transparent: true, opacity: (full ? 0.075 : 0.045) * BRIGHT, depthWrite: false }));
+      color: 0x000000, transparent: true, opacity: 0.006, depthWrite: false }));
     slab.position.set(ax, SHEET_Y0 + SHEET / 2, 0);
     slab.userData = { layer: l, full };
     scene.add(slab); slabs.push(slab);
     const edges = new THREE.LineSegments(new THREE.EdgesGeometry(slab.geometry),
-      new THREE.LineBasicMaterial({ color: full ? PAL.slabEdgeFull : PAL.slabEdge, transparent: true }));
+      new THREE.LineBasicMaterial({ color: full ? PAL.slabEdgeFull : PAL.slabEdge, transparent: true, opacity: full ? 0.13 : 0.09 }));
     edges.position.copy(slab.position); scene.add(edges);
     slab.userData.edges = edges; slab.userData.baseOpacity = slab.material.opacity;
+    slab.userData.baseEdge = edges.material.opacity;
     const heads = full ? arch.attn_heads : arch.linear_v_heads;
     slab.userData.heads = heads;
     headStart.push(headPos.length / 6);
@@ -130,7 +163,7 @@ export function createMap(canvas, labelsDiv, arch, cb) {
   const headGeo = new THREE.BufferGeometry(); headGeo.setAttribute("position", new THREE.Float32BufferAttribute(headPos, 3));
   const headCol = new Float32Array(headPos.length);
   headGeo.setAttribute("color", new THREE.BufferAttribute(headCol, 3));
-  const headMat = new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.55 }); headMat.userData.base = 0.55;
+  const headMat = new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.10 }); headMat.userData.base = 0.10;
   scene.add(new THREE.LineSegments(headGeo, headMat)); fadeLines.push(headMat);
   let headLevels = null, headSel = null, headHover = null;
   const band = op => { const m = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({
@@ -163,12 +196,12 @@ export function createMap(canvas, labelsDiv, arch, cb) {
   paintHeads();
   const endSlabs = [];
   for (const x of [X0, X1]) {
-    const m = new THREE.LineBasicMaterial({ color: PAL.slabEdgeFull, transparent: true }); m.userData.base = 1;
+    const m = new THREE.LineBasicMaterial({ color: PAL.slabEdgeFull, transparent: true, opacity: 0.45 }); m.userData.base = 0.45;
     const slab = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(0.14, 1.4, 2.2)), m);
     slab.position.set(x, 0, 0); scene.add(slab); endSlabs.push(m);
   }
   const wg = new THREE.BufferGeometry(); wg.setAttribute("position", new THREE.Float32BufferAttribute(wires, 3));
-  const wireMat = new THREE.LineBasicMaterial({ color: PAL.wire, transparent: true }); wireMat.userData.base = 1;
+  const wireMat = new THREE.LineBasicMaterial({ color: PAL.wire, transparent: true, opacity: 0.4 }); wireMat.userData.base = 0.4;
   scene.add(new THREE.LineSegments(wg, wireMat)); fadeLines.push(wireMat, ...endSlabs);
   const dataOutline = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: PAL.wireData }));
   dataOutline.frustumCulled = false;
@@ -291,7 +324,7 @@ export function createMap(canvas, labelsDiv, arch, cb) {
   }
 
   // layer labels: text drawn in each layer's plane, just above the top-right corner of its neuron sheet
-  const LABEL_H = Number(new URLSearchParams(location.search).get("labelsize")) || 0.2;
+  const LABEL_H = Number(new URLSearchParams(location.search).get("labelsize")) || 0.5;
   const labels = [];
   for (let l = 0; l < L; l++) {
     const cv = document.createElement("canvas"), ctx = cv.getContext("2d"), font = "600 64px ui-monospace, Menlo, monospace";
@@ -300,8 +333,8 @@ export function createMap(canvas, labelsDiv, arch, cb) {
     ctx.font = font; ctx.fillStyle = "#fff"; ctx.textBaseline = "middle"; ctx.fillText(`L${l}`, 4, 42);
     const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 8;
     const w = LABEL_H * tw / 80;
-    const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, side: THREE.DoubleSide, color: 0xc8d4da });
-    mat.userData.base = 0.85;
+    const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, side: THREE.DoubleSide, color: 0xc2ccd0 });
+    mat.userData.base = 0.9;
     const m = new THREE.Mesh(new THREE.PlaneGeometry(w, LABEL_H), mat);
     // the plane's +x runs toward -z after this turn, so the text reads toward the sheet's right edge seen from +x
     m.rotation.y = Math.PI / 2;
@@ -310,7 +343,7 @@ export function createMap(canvas, labelsDiv, arch, cb) {
     scene.add(m); labels.push(m);
   }
   const dataLayers = new Set();
-  let unitsLayer = null;
+  let unitsLayer = null, lastUnits = null;
 
   // annotations: short HTML labels pinned to neurons, re-projected every frame (Claude points things out with these)
   let notes = [];
@@ -338,7 +371,7 @@ export function createMap(canvas, labelsDiv, arch, cb) {
     if (pending) return; pending = true;
     requestAnimationFrame(() => {
       pending = false;
-      for (const m of [pointMat, hiMat, markPts.material, webPts.material]) { m.uniforms.ref.value = homeDist; m.uniforms.tdist.value = curDist(); }
+      for (const m of [pointMat, unitMat, hiMat, markPts.material, webPts.material]) { m.uniforms.ref.value = homeDist; m.uniforms.tdist.value = curDist(); }
       applyFade();
       renderer.render(scene, camera); placeNotes();
     });
@@ -354,7 +387,7 @@ export function createMap(canvas, labelsDiv, arch, cb) {
       // distance at which the model's bounding sphere fits the visible gap, then place the camera there once
       const center = home.target, r = Math.max(...bounds.map(b => b.distanceTo(center)));
       const vHalf = THREE.MathUtils.degToRad(camera.fov / 2), hHalf = Math.atan(Math.tan(vHalf) * availW / h);
-      homeDist = r / Math.sin(Math.min(vHalf, hHalf)) * 0.82;
+      homeDist = r / Math.sin(Math.min(vHalf, hHalf)) * 0.90;
       camera.position.copy(home.target).addScaledVector(home.dir, homeDist);
       controls.update();
       fitPerPx = homeDist;
@@ -496,7 +529,8 @@ export function createMap(canvas, labelsDiv, arch, cb) {
     fade.fx = fx; fade.fw = fw; fade.amt = amt; fade.side = side;
     for (const slab of slabs) {
       const d = (slab.position.x - fx) / fw, f = 1 - amt * (1 - Math.exp(-d * d));
-      slab.material.opacity = slab.userData.baseOpacity * f; slab.userData.edges.material.opacity = f;
+      slab.material.opacity = slab.userData.baseOpacity * f;
+      slab.userData.edges.material.opacity = f * (slab.userData.baseEdge ?? 1);
     }
     for (let l = 0; l < L; l++) {
       const d = (layerX(l) + MLP_DX - fx) / fw;
@@ -564,20 +598,39 @@ export function createMap(canvas, labelsDiv, arch, cb) {
     setNeuronHeads(list) { neuronHeads = list || []; refreshHighlights(); },
     // the swept neurons' colours show on one layer at a time (the current one); the others go back to idle
     setUnits(layer, units) {
-      if (unitsLayer !== null && unitsLayer !== layer) for (let n = 0; n < N; n++) PAL.idle.toArray(col, (unitsLayer * N + n) * 3);
+      if (unitsLayer !== null && unitsLayer !== layer) {
+        if (allRanks) paintAllColors();
+        else for (let n = 0; n < N; n++) PAL.idle.toArray(col, (unitsLayer * N + n) * 3);
+        labels[unitsLayer].material.color.set(0x9aa8ae);
+      }
       unitsLayer = layer;
       dataLayers.add(layer);
       labels[layer].material.userData.base = 1; labels[layer].material.color.set(0xffffff);
-      const zs = units.filter(u => u.kind === "neuron").map(u => u.z);
-      const rnd = units.filter(u => u.kind === "random").map(u => u.z);
-      const floor = rnd.length ? Math.max(...rnd) : Math.min(...zs), top = Math.max(...zs, floor + 1e-6);
-      for (const u of units) {
-        if (u.kind !== "neuron") continue;
-        let c = PAL.swept;
-        if (u.name) c = PAL.named;
-        else if (u.z > floor) c = PAL.lo.clone().lerp(PAL.hi, Math.min(1, (u.z - floor) / (top - floor)));
+      // rank, not raw score: a census z spans 0..90 with a long tail, so a rank keeps every sheet in hue
+      const measured = units.filter(u => u.kind === "neuron");
+      const order = [...measured].sort((a, b) => a.z - b.z);
+      const rank = new Map(order.map((u, i) => [u.n, order.length > 1 ? i / (order.length - 1) : 0]));
+      // the API returns units sorted by score, and normal blending lets the last dot win each pixel: drawn in place
+      // a whole sheet would take the colour of its coldest neurons. A seeded shuffle turns it into an even mosaic.
+      let seed = 0x9e3779b9;
+      const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
+      for (let i = measured.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [measured[i], measured[j]] = [measured[j], measured[i]]; }
+      const up = [], uc = [], hue = new THREE.Color();
+      for (const u of measured) {
+        const c = u.name ? PAL.named : rampColor(hue, rank.get(u.n) ?? 0);
         c.toArray(col, (layer * N + u.n) * 3);
+        const p = neuronPos(layer, u.n);
+        up.push(p.x, p.y, p.z); uc.push(c.r, c.g, c.b);
       }
+      unitGeo.setAttribute("position", new THREE.Float32BufferAttribute(up, 3));
+      unitGeo.setAttribute("color", new THREE.Float32BufferAttribute(uc, 3));
+      // a sparse sweep is drawn big; a whole-layer census (8k rows) would additively saturate into a solid sheet,
+      // so keep the point count per pixel roughly constant and let the dots stay individual
+      unitCount = up.length / 3;
+      unitMat.uniforms.size.value = UNIT_SIZE * dotStyle.size * Math.min(1, Math.sqrt(UNIT_SEED / Math.max(1, unitCount))) * Math.min(devicePixelRatio, 2);
+      unitMat.uniforms.bright.value = dotStyle.bright;
+      unitPts.visible = up.length > 0;
+      lastUnits = units;
       geo.attributes.color.needsUpdate = true;
       const dl = [];
       for (const l of dataLayers) {
@@ -585,6 +638,24 @@ export function createMap(canvas, labelsDiv, arch, cb) {
         for (let i = 0; i < 4; i++) dl.push(...cs[i].toArray(), ...cs[(i + 1) % 4].toArray());
       }
       dataOutline.geometry.setAttribute("position", new THREE.Float32BufferAttribute(dl, 3));
+      render();
+    },
+    // the dot bar: size and brightness of the neuron cloud (1 = the defaults); a census layer scales its own size
+    setDotStyle({ size, bright } = {}) {
+      if (size != null) dotStyle.size = Math.max(0.2, Math.min(4, +size));
+      if (bright != null) dotStyle.bright = Math.max(0.05, Math.min(4, +bright));
+      pointMat.uniforms.size.value = 1.6 * dotStyle.size * Math.min(devicePixelRatio, 2);
+      pointMat.uniforms.bright.value = dotStyle.bright;
+      unitMat.uniforms.bright.value = dotStyle.bright;
+      unitMat.uniforms.size.value = UNIT_SIZE * dotStyle.size * Math.min(1, Math.sqrt(UNIT_SEED / Math.max(1, unitCount))) * Math.min(devicePixelRatio, 2);
+      render();
+    },
+    get dotStyle() { return { ...dotStyle }; },
+    // the census in one byte per neuron: within-layer percentile (255 = no rows). Colours every floor at once.
+    setRanks(bytes) {
+      allRanks = bytes && bytes.length === L * N ? bytes : null;
+      paintAllColors();
+      geo.attributes.color.needsUpdate = true;
       render();
     },
     // fly: bring the neuron into view without ever zooming out from where the user is
@@ -615,6 +686,7 @@ export function createMap(canvas, labelsDiv, arch, cb) {
       }
       geo.attributes.position.needsUpdate = true;
       geo.computeBoundingSphere();
+      if (lastUnits) this.setUnits(unitsLayer, lastUnits);
       buildWeb();
       refreshHighlights();
     },
